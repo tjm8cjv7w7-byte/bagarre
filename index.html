@@ -1,0 +1,926 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+    <title>Bagarre de Cité - Prototype Beat 'em Up</title>
+    <script src="https://cdn.jsdelivr.net/npm/phaser@3.60.0/dist/phaser.min.js"></script>
+    <style>
+        * {
+            box-sizing: border-box;
+            margin: 0;
+            padding: 0;
+            user-select: none;
+            -webkit-user-select: none;
+            touch-action: none;
+            overflow: hidden;
+        }
+        body, html {
+            width: 100%;
+            height: 100%;
+            background-color: #0b0d13;
+            display: flex;
+            justify-content: center;
+            align-items: center;
+            font-family: 'Arial Black', Impact, sans-serif;
+        }
+        #game-container {
+            width: 100vw;
+            height: 56.25vw;
+            max-width: 100%;
+            max-height: 100vh;
+            position: relative;
+            box-shadow: 0 10px 30px rgba(0,0,0,0.8);
+            border: 2px solid #222;
+        }
+        canvas {
+            display: block;
+            width: 100% !important;
+            height: 100% !important;
+        }
+    </style>
+</head>
+<body>
+
+<div id="game-container"></div>
+
+<script>
+const GAME_WIDTH = 1280;
+const GAME_HEIGHT = 720;
+
+const config = {
+    type: Phaser.AUTO,
+    width: GAME_WIDTH,
+    height: GAME_HEIGHT,
+    parent: 'game-container',
+    physics: {
+        default: 'arcade',
+        arcade: {
+            gravity: { y: 0 },
+            debug: false
+        }
+    },
+    scene: {
+        preload: preload,
+        create: create,
+        update: update
+    }
+};
+
+const game = new Phaser.Game(config);
+
+let player;
+let cursors;
+let enemies;
+let hitboxes;
+let camera;
+let score = 0;
+let scoreText;
+let comboCount = 0;
+let comboText;
+let comboTimer;
+let goArrow;
+let stageLimit = 1200;
+let currentWave = 0;
+let waveActive = false;
+
+let joystickBase;
+let joystickThumb;
+let joystickActive = false;
+let joystickDir = { x: 0, y: 0 };
+let btnPunch, btnKick, btnJump, btnSpecial;
+
+let playerHealth = 100;
+let playerMaxHealth = 100;
+let playerLives = 3;
+let isAttacking = false;
+let isJumping = false;
+let isHit = false;
+let basePlayerY = 0;
+
+const STREET_TOP = 460;
+const STREET_BOTTOM = 650;
+const LEVEL_LENGTH = 2400;
+
+function preload() {
+    createArtAssets(this);
+}
+
+function create() {
+    camera = this.cameras.main;
+    camera.setBounds(0, 0, LEVEL_LENGTH, GAME_HEIGHT);
+    this.physics.world.setBounds(0, STREET_TOP, LEVEL_LENGTH, STREET_BOTTOM - STREET_TOP);
+
+    this.add.tileSprite(GAME_WIDTH, 200, LEVEL_LENGTH * 2, 400, 'sky_bg').setScrollFactor(0.1).setOrigin(0.5, 0.5);
+    this.add.tileSprite(GAME_WIDTH, 250, LEVEL_LENGTH * 2, 500, 'hlm_distant').setScrollFactor(0.2).setOrigin(0.5, 0.5);
+    this.add.tileSprite(LEVEL_LENGTH / 2, 350, LEVEL_LENGTH, 500, 'hlm_mid').setScrollFactor(0.5).setOrigin(0.5, 0.5);
+
+    this.add.image(0, 0, 'street_main').setOrigin(0, 0);
+
+    enemies = this.physics.add.group();
+    hitboxes = this.physics.add.group();
+
+    player = this.physics.add.sprite(200, 550, 'player_idle');
+    player.setOrigin(0.5, 0.9);
+    player.setCollideWorldBounds(true);
+    player.body.setSize(50, 40);
+    player.body.setOffset(15, 75);
+    player.depth = player.y;
+
+    createPlayerAnimations(this);
+    player.play('p_idle');
+
+    goArrow = this.add.image(GAME_WIDTH - 150, 160, 'go_arrow')
+        .setScrollFactor(0)
+        .setScale(0.8)
+        .setVisible(false);
+    this.tweens.add({
+        targets: goArrow,
+        scaleX: 1.0,
+        scaleY: 1.0,
+        duration: 500,
+        yoyo: true,
+        repeat: -1
+    });
+
+    if (this.input.keyboard) {
+        this.input.keyboard.on('keydown-X', () => { executeAttack(this, 'punch'); });
+        this.input.keyboard.on('keydown-C', () => { executeAttack(this, 'kick'); });
+        this.input.keyboard.on('keydown-SPACE', () => { executeJump(this); });
+        this.input.keyboard.on('keydown-V', () => { executeAttack(this, 'special'); });
+        cursors = this.input.keyboard.createCursorKeys();
+    }
+
+    triggerWave(this, 1);
+    createHUD(this);
+    createMobileControls(this);
+    createAudioSynthesizer(this);
+
+    this.physics.add.overlap(hitboxes, enemies, handleHitEnemy, null, this);
+}
+
+function update() {
+    enemies.getChildren().forEach(e => {
+        e.depth = e.y;
+    });
+    player.depth = player.y;
+
+    if (player.x > camera.scrollX + 400 && player.x < stageLimit - 100) {
+        camera.scrollX = player.x - 400;
+    }
+
+    if (waveActive && player.x > stageLimit - 150) {
+        player.x = stageLimit - 150;
+    }
+
+    if (!isAttacking && !isHit) {
+        let vx = 0;
+        let vy = 0;
+        const speed = 250;
+
+        const leftDown = (cursors && cursors.left.isDown) || joystickDir.x < -0.3;
+        const rightDown = (cursors && cursors.right.isDown) || joystickDir.x > 0.3;
+        const upDown = (cursors && cursors.up.isDown) || joystickDir.y < -0.3;
+        const downDown = (cursors && cursors.down.isDown) || joystickDir.y > 0.3;
+
+        if (leftDown) {
+            vx = -speed;
+            player.flipX = true;
+        } else if (rightDown) {
+            vx = speed;
+            player.flipX = false;
+        }
+
+        if (upDown) {
+            vy = -speed * 0.6;
+        } else if (downDown) {
+            vy = speed * 0.6;
+        }
+
+        player.setVelocity(vx, vy);
+
+        const currentAnimKey = player.anims.currentAnim ? player.anims.currentAnim.key : null;
+        if ((vx !== 0 || vy !== 0) && !isJumping) {
+            if (currentAnimKey !== 'p_walk') {
+                player.play('p_walk');
+            }
+        } else if (!isJumping) {
+            if (currentAnimKey !== 'p_idle') {
+                player.play('p_idle');
+            }
+        }
+    }
+
+    enemies.getChildren().forEach(enemy => {
+        if (!enemy.isDead && !enemy.isHit) {
+            let dx = player.x - enemy.x;
+            let dy = player.y - enemy.y;
+            let dist = Math.sqrt(dx * dx + dy * dy);
+
+            if (dist > 70) {
+                enemy.flipX = dx < 0;
+                let moveX = dx > 0 ? 120 : -120;
+                let moveY = dy > 0 ? 60 : -60;
+                enemy.setVelocity(moveX, moveY);
+                enemy.play(enemy.keyPrefix + '_walk', true);
+            } else {
+                enemy.setVelocity(0, 0);
+                if (Math.random() < 0.02 && !enemy.isAttacking) {
+                    enemyAttack(this, enemy);
+                }
+            }
+        }
+    });
+
+    if (waveActive && enemies.countActive(true) === 0) {
+        waveActive = false;
+        goArrow.setVisible(true);
+        stageLimit += 800;
+        if (stageLimit > LEVEL_LENGTH) stageLimit = LEVEL_LENGTH;
+        if (currentWave < 3) {
+            triggerWave(this, currentWave + 1);
+        }
+    }
+}
+
+function executeAttack(scene, type) {
+    if (isAttacking || isHit) return;
+    isAttacking = true;
+    player.setVelocity(0, 0);
+
+    let anim = type === 'punch' ? 'p_punch' : (type === 'kick' ? 'p_kick' : 'p_special');
+    player.play(anim, true);
+
+    playSfx('sfx_swipe', 0.6);
+
+    let hx = player.flipX ? player.x - 65 : player.x + 65;
+    let hy = player.y - 45;
+    let hitbox = scene.add.zone(hx, hy, 70, 50);
+    scene.physics.add.existing(hitbox);
+    hitbox.body.setAllowGravity(false);
+    hitbox.owner = 'player';
+    hitbox.attackType = type;
+    hitbox.damage = type === 'special' ? 25 : (type === 'kick' ? 15 : 10);
+    hitboxes.add(hitbox);
+
+    scene.time.delayedCall(150, () => {
+        if (hitbox && hitbox.active) hitbox.destroy();
+    });
+
+    scene.time.delayedCall(300, () => {
+        isAttacking = false;
+        player.play('p_idle', true);
+    });
+}
+
+function executeJump(scene) {
+    if (isJumping || isAttacking || isHit) return;
+    isJumping = true;
+    basePlayerY = player.y;
+
+    playSfx('sfx_jump', 0.5);
+
+    scene.tweens.add({
+        targets: player,
+        y: basePlayerY - 120,
+        duration: 350,
+        ease: 'Quad.easeOut',
+        yoyo: true,
+        onComplete: () => {
+            isJumping = false;
+            player.y = basePlayerY;
+            player.play('p_idle', true);
+        }
+    });
+}
+
+function enemyAttack(scene, enemy) {
+    enemy.isAttacking = true;
+    enemy.setVelocity(0, 0);
+    enemy.play(enemy.keyPrefix + '_punch', true);
+
+    playSfx('sfx_swipe', 0.4);
+
+    let hx = enemy.flipX ? enemy.x - 55 : enemy.x + 55;
+    let hy = enemy.y - 45;
+
+    let hitbox = scene.add.zone(hx, hy, 50, 40);
+    scene.physics.add.existing(hitbox);
+    hitboxes.add(hitbox);
+
+    scene.physics.add.overlap(hitbox, player, () => {
+        if (!isHit && !isJumping) {
+            handlePlayerHit(scene, enemy);
+        }
+    });
+
+    scene.time.delayedCall(200, () => {
+        if (hitbox && hitbox.active) hitbox.destroy();
+    });
+
+    scene.time.delayedCall(600, () => {
+        if (enemy && enemy.active) {
+            enemy.isAttacking = false;
+            enemy.play(enemy.keyPrefix + '_idle', true);
+        }
+    });
+}
+
+function handleHitEnemy(hitbox, enemy) {
+    if (hitbox.owner !== 'player' || enemy.isDead || enemy.isHit) return;
+
+    enemy.isHit = true;
+    enemy.setVelocity(player.flipX ? -150 : 150, -50);
+    enemy.health -= hitbox.damage;
+
+    let fx = this.add.image(enemy.x, enemy.y - 50, 'hit_fx').setScale(0.8);
+    this.tweens.add({
+        targets: fx,
+        alpha: 0,
+        scaleX: 1.3,
+        scaleY: 1.3,
+        duration: 150,
+        onComplete: () => fx.destroy()
+    });
+
+    playSfx('sfx_hit', 0.7);
+
+    comboCount++;
+    updateCombo();
+
+    if (enemy.health <= 0) {
+        enemy.isDead = true;
+        enemy.play(enemy.keyPrefix + '_down', true);
+        enemy.setVelocity(player.flipX ? -250 : 250, 0);
+        score += 150;
+        scoreText.setText(`SCORE: ${score.toString().padStart(5, '0')}`);
+
+        this.time.delayedCall(800, () => {
+            this.tweens.add({
+                targets: enemy,
+                alpha: 0,
+                duration: 500,
+                onComplete: () => enemy.destroy()
+            });
+        });
+    } else {
+        enemy.play(enemy.keyPrefix + '_hit', true);
+        this.time.delayedCall(250, () => {
+            if (enemy && enemy.active) {
+                enemy.isHit = false;
+                enemy.setVelocity(0, 0);
+            }
+        });
+    }
+    if (hitbox && hitbox.active) hitbox.destroy();
+}
+
+function handlePlayerHit(scene, enemy) {
+    isHit = true;
+    player.setVelocity(enemy.flipX ? -200 : 200, 0);
+    player.play('p_hit', true);
+    playerHealth = Math.max(0, playerHealth - 10);
+    updateHUDBars();
+
+    playSfx('sfx_hit_player', 0.8);
+    scene.cameras.main.flash(100, 150, 0, 0);
+
+    scene.time.delayedCall(300, () => {
+        isHit = false;
+        if (playerHealth <= 0) {
+            playerLives--;
+            if (playerLives >= 0) {
+                playerHealth = 100;
+                updateHUDBars();
+                player.x = camera.scrollX + 150;
+                player.y = 550;
+            } else {
+                alert("GAME OVER ! Réessaye !");
+                window.location.reload();
+            }
+        }
+    });
+}
+
+function triggerWave(scene, waveNum) {
+    waveActive = true;
+    goArrow.setVisible(false);
+    currentWave = waveNum;
+
+    let spawnX = Math.min(camera.scrollX + GAME_WIDTH - 60, stageLimit - 80);
+    let numEnemies = waveNum === 1 ? 2 : (waveNum === 2 ? 3 : 4);
+    for (let i = 0; i < numEnemies; i++) {
+        scene.time.delayedCall(i * 600, () => {
+            let enemyType = i % 2 === 0 ? 'thug' : 'heavy';
+            let e = scene.physics.add.sprite(spawnX, Phaser.Math.Between(STREET_TOP + 30, STREET_BOTTOM - 30), enemyType + '_idle');
+            e.setOrigin(0.5, 0.9);
+            e.body.setSize(50, 40);
+            e.body.setOffset(15, 75);
+            e.health = enemyType === 'heavy' ? 45 : 30;
+            e.keyPrefix = enemyType;
+            e.isDead = false;
+            e.isHit = false;
+            enemies.add(e);
+        });
+    }
+}
+
+function updateCombo() {
+    comboText.setText(`COMBO x${comboCount}!`);
+    comboText.setVisible(true);
+    comboText.setScale(1.5);
+
+    if (comboTimer) comboTimer.destroy();
+    comboTimer = game.scene.scenes[0].time.delayedCall(1500, () => {
+        comboCount = 0;
+        comboText.setVisible(false);
+    });
+}
+
+function createHUD(scene) {
+    let hudBg = scene.add.graphics().setScrollFactor(0);
+    hudBg.fillStyle(0x000000, 0.4);
+    hudBg.fillRect(10, 10, 320, 85);
+
+    scene.add.text(25, 18, 'JOUEUR 1', { font: '20px "Arial Black", Impact', fill: '#ffffff' }).setScrollFactor(0);
+    scene.add.graphics().setScrollFactor(0).fillStyle(0x333333).fillRect(25, 45, 200, 18);
+    scene.healthBar = scene.add.graphics().setScrollFactor(0);
+    scene.livesText = scene.add.text(235, 43, `x${playerLives}`, { font: '20px "Arial Black", Impact', fill: '#ffcc00' }).setScrollFactor(0);
+
+    scoreText = scene.add.text(25, 68, 'SCORE: 00000', { font: '16px "Arial Black", Impact', fill: '#00ffcc' }).setScrollFactor(0);
+
+    comboText = scene.add.text(GAME_WIDTH / 2, 100, 'COMBO x0', { font: '32px "Arial Black", Impact', fill: '#ffaa00', stroke: '#000', strokeThickness: 5 })
+        .setOrigin(0.5)
+        .setScrollFactor(0)
+        .setVisible(false);
+
+    updateHUDBars();
+}
+
+function updateHUDBars() {
+    let scene = game.scene.scenes[0];
+    if (!scene || !scene.healthBar) return;
+    scene.healthBar.clear();
+    scene.healthBar.fillStyle(0xff3300);
+    scene.healthBar.fillRect(25, 45, (playerHealth / playerMaxHealth) * 200, 18);
+    scene.livesText.setText(`x${playerLives}`);
+}
+
+function createMobileControls(scene) {
+    let jBaseX = 150;
+    let jBaseY = GAME_HEIGHT - 130;
+    joystickBase = scene.add.image(jBaseX, jBaseY, 'joy_base').setScrollFactor(0).setScale(0.9).setInteractive();
+    joystickThumb = scene.add.image(jBaseX, jBaseY, 'joy_thumb').setScrollFactor(0).setScale(0.9);
+
+    scene.input.on('pointerdown', (pointer) => {
+        let dist = Phaser.Math.Distance.Between(pointer.x, pointer.y, jBaseX, jBaseY);
+        if (dist < 110) {
+            joystickActive = true;
+        }
+    });
+
+    scene.input.on('pointermove', (pointer) => {
+        if (joystickActive) {
+            let angle = Phaser.Math.Angle.Between(jBaseX, jBaseY, pointer.x, pointer.y);
+            let dist = Math.min(Phaser.Math.Distance.Between(jBaseX, jBaseY, pointer.x, pointer.y), 60);
+
+            joystickThumb.x = jBaseX + Math.cos(angle) * dist;
+            joystickThumb.y = jBaseY + Math.sin(angle) * dist;
+
+            joystickDir.x = Math.cos(angle) * (dist / 60);
+            joystickDir.y = Math.sin(angle) * (dist / 60);
+        }
+    });
+
+    scene.input.on('pointerup', () => {
+        joystickActive = false;
+        joystickThumb.x = jBaseX;
+        joystickThumb.y = jBaseY;
+        joystickDir = { x: 0, y: 0 };
+    });
+
+    btnPunch = scene.add.image(GAME_WIDTH - 210, GAME_HEIGHT - 150, 'btn_punch').setScrollFactor(0).setScale(1.0).setInteractive();
+    btnKick = scene.add.image(GAME_WIDTH - 90, GAME_HEIGHT - 140, 'btn_kick').setScrollFactor(0).setScale(1.0).setInteractive();
+    btnJump = scene.add.image(GAME_WIDTH - 110, GAME_HEIGHT - 60, 'btn_jump').setScrollFactor(0).setScale(0.9).setInteractive();
+    btnSpecial = scene.add.image(GAME_WIDTH - 230, GAME_HEIGHT - 65, 'btn_spec').setScrollFactor(0).setScale(0.85).setInteractive();
+
+    btnPunch.on('pointerdown', () => executeAttack(scene, 'punch'));
+    btnKick.on('pointerdown', () => executeAttack(scene, 'kick'));
+    btnJump.on('pointerdown', () => executeJump(scene));
+    btnSpecial.on('pointerdown', () => executeAttack(scene, 'special'));
+}
+
+function createArtAssets(scene) {
+    let sky = scene.textures.createCanvas('sky_bg', 512, 400);
+    let ctx = sky.context;
+    let grad = ctx.createLinearGradient(0, 0, 0, 400);
+    grad.addColorStop(0, '#e88d67');
+    grad.addColorStop(0.4, '#f7b887');
+    grad.addColorStop(0.8, '#ffd8b3');
+    grad.addColorStop(1, '#ffeedb');
+    ctx.fillStyle = grad;
+    ctx.fillRect(0, 0, 512, 400);
+    sky.refresh();
+
+    let hlmD = scene.textures.createCanvas('hlm_distant', 512, 500);
+    let ctxD = hlmD.context;
+    ctxD.fillStyle = '#bfa899';
+    for (let i = 0; i < 6; i++) {
+        let h = 180 + i * 30;
+        ctxD.fillRect(i * 90, 500 - h, 75, h);
+        ctxD.fillStyle = '#e6cfbf';
+        for (let r = 0; r < 10; r++) {
+            for (let c = 0; c < 3; c++) {
+                ctxD.fillRect(i * 90 + 10 + c * 20, 500 - h + 15 + r * 22, 10, 8);
+            }
+        }
+        ctxD.fillStyle = '#9c8677';
+    }
+    hlmD.refresh();
+
+    let hlmM = scene.textures.createCanvas('hlm_mid', 1024, 500);
+    let ctxM = hlmM.context;
+    ctxM.fillStyle = '#8f8882';
+    ctxM.fillRect(50, 80, 280, 420);
+    ctxM.fillRect(400, 110, 310, 390);
+    ctxM.fillRect(780, 60, 240, 440);
+    for (let i = 0; i < 3; i++) {
+        let xOff = [50, 400, 780][i];
+        let w = [280, 310, 240][i];
+        let h = [420, 390, 440][i];
+        for (let f = 0; f < 12; f++) {
+            for (let cw = 0; cw < Math.floor(w / 40); cw++) {
+                ctxM.fillStyle = '#ffeaad';
+                ctxM.fillRect(xOff + 15 + cw * 35, 500 - h + 20 + f * 25, 18, 12);
+            }
+        }
+    }
+    hlmM.refresh();
+
+    let st = scene.textures.createCanvas('street_main', LEVEL_LENGTH, GAME_HEIGHT);
+    let ctxS = st.context;
+
+    ctxS.fillStyle = '#6e6a66';
+    ctxS.fillRect(0, STREET_TOP, LEVEL_LENGTH, 40);
+    ctxS.fillStyle = '#423f3d';
+    ctxS.fillRect(0, STREET_TOP + 40, LEVEL_LENGTH, STREET_BOTTOM - STREET_TOP - 40);
+
+    ctxS.fillStyle = '#a8a29d';
+    ctxS.fillRect(0, STREET_TOP + 36, LEVEL_LENGTH, 6);
+    ctxS.fillStyle = '#d6d1ca';
+    for (let x = 100; x < LEVEL_LENGTH; x += 400) {
+        for (let j = 0; j < 6; j++) {
+            ctxS.fillRect(x + j * 22, STREET_TOP + 55, 12, 100);
+        }
+    }
+
+    ctxS.fillStyle = '#2d544b';
+    ctxS.fillRect(150, STREET_TOP - 120, 400, 110);
+    ctxS.strokeStyle = '#fff';
+    ctxS.lineWidth = 2;
+    ctxS.strokeRect(160, STREET_TOP - 110, 380, 95);
+    ctxS.fillStyle = '#1e3832';
+    ctxS.fillRect(160, STREET_TOP - 75, 100, 45);
+    ctxS.fillStyle = '#555';
+    ctxS.fillRect(150, STREET_TOP - 130, 400, 10);
+    ctxS.fillStyle = '#a68558';
+    ctxS.fillRect(150, STREET_TOP - 120, 5, 120);
+    ctxS.fillRect(550, STREET_TOP - 120, 5, 120);
+    ctxS.fillStyle = '#333';
+    ctxS.fillRect(170, STREET_TOP - 130, 4, 90);
+    ctxS.fillStyle = '#fff';
+    ctxS.fillRect(160, STREET_TOP - 135, 24, 16);
+    ctxS.strokeRect(160, STREET_TOP - 135, 24, 16);
+    ctxS.strokeStyle = '#e65100';
+    ctxS.strokeRect(166, STREET_TOP - 125, 12, 6);
+
+    ctxS.fillStyle = '#bda48e';
+    ctxS.fillRect(800, STREET_TOP - 220, 450, 210);
+    ctxS.fillStyle = '#1e3d2f';
+    ctxS.fillRect(810, STREET_TOP - 130, 220, 40);
+    ctxS.fillStyle = '#ffb300';
+    ctxS.font = 'bold 16px Arial';
+    ctxS.fillText('ÉPICERIE DU QUARTIER', 825, STREET_TOP - 105);
+    for (let r = 0; r < 20; r++) {
+        ctxS.fillStyle = r % 2 === 0 ? '#e65100' : '#fff';
+        ctxS.fillRect(810 + r * 11, STREET_TOP - 90, 11, 15);
+    }
+    ctxS.fillStyle = '#222';
+    ctxS.fillRect(820, STREET_TOP - 75, 80, 65);
+    ctxS.fillStyle = '#8d6e63';
+    ctxS.fillRect(915, STREET_TOP - 45, 60, 35);
+    ctxS.fillStyle = '#ff3300';
+    ctxS.fillRect(920, STREET_TOP - 40, 12, 10);
+    ctxS.fillStyle = '#ffaa00';
+    ctxS.fillRect(935, STREET_TOP - 40, 12, 10);
+
+    ctxS.fillStyle = '#c7b39f';
+    ctxS.fillRect(1650, STREET_TOP - 220, 400, 210);
+    ctxS.fillStyle = '#b71c1c';
+    ctxS.fillRect(1660, STREET_TOP - 130, 240, 40);
+    ctxS.fillStyle = '#fff';
+    ctxS.font = 'bold 18px Arial';
+    ctxS.fillText('KEBAB LE CHIEF', 1700, STREET_TOP - 105);
+    for (let r = 0; r < 22; r++) {
+        ctxS.fillStyle = r % 2 === 0 ? '#b71c1c' : '#ffcc00';
+        ctxS.fillRect(1660 + r * 11, STREET_TOP - 90, 11, 15);
+    }
+    ctxS.fillStyle = '#333';
+    ctxS.fillRect(1670, STREET_TOP - 75, 100, 65);
+
+    ctxS.fillStyle = '#e65100';
+    ctxS.font = 'bold 24px Impact, Arial';
+    ctxS.fillText('93', 140, STREET_TOP - 20);
+    ctxS.fillStyle = '#00e5ff';
+    ctxS.fillText('CITÉ', 230, STREET_TOP - 20);
+    ctxS.fillStyle = '#ff0055';
+    ctxS.font = 'bold 20px Impact';
+    ctxS.fillText('SOK', 780, STREET_TOP - 180);
+    ctxS.fillStyle = '#ffeb3b';
+    ctxS.fillText('BANLIEUE', 1300, STREET_TOP - 160);
+
+    for (let lx = 300; lx < LEVEL_LENGTH; lx += 600) {
+        ctxS.fillStyle = '#333';
+        ctxS.fillRect(lx, STREET_TOP - 180, 6, 170);
+        ctxS.fillStyle = '#ffd54f';
+        ctxS.fillRect(lx - 12, STREET_TOP - 190, 30, 12);
+    }
+
+    st.refresh();
+
+    let jb = scene.textures.createCanvas('joy_base', 140, 140);
+    let jbCtx = jb.context;
+    jbCtx.fillStyle = 'rgba(255,255,255,0.15)';
+    jbCtx.strokeStyle = 'rgba(255,255,255,0.4)';
+    jbCtx.lineWidth = 4;
+    jbCtx.beginPath(); jbCtx.arc(70, 70, 65, 0, Math.PI * 2); jbCtx.fill(); jbCtx.stroke();
+    jb.refresh();
+
+    let jt = scene.textures.createCanvas('joy_thumb', 140, 140);
+    let jtCtx = jt.context;
+    jtCtx.fillStyle = 'rgba(255,255,255,0.35)';
+    jtCtx.strokeStyle = 'rgba(255,255,255,0.6)';
+    jtCtx.lineWidth = 3;
+    jtCtx.beginPath(); jtCtx.arc(70, 70, 35, 0, Math.PI * 2); jtCtx.fill(); jtCtx.stroke();
+    jt.refresh();
+
+    let bp = scene.textures.createCanvas('btn_punch', 90, 90);
+    let bpCtx = bp.context;
+    bpCtx.fillStyle = 'rgba(230, 81, 0, 0.45)';
+    bpCtx.strokeStyle = '#ff9800';
+    bpCtx.lineWidth = 4;
+    bpCtx.beginPath(); bpCtx.arc(45, 45, 40, 0, Math.PI * 2); bpCtx.fill(); bpCtx.stroke();
+    bpCtx.fillStyle = '#fff'; bpCtx.font = 'bold 20px Arial'; bpCtx.textAlign = 'center'; bpCtx.textBaseline = 'middle';
+    bpCtx.fillText('POING', 45, 45); bp.refresh();
+
+    let bk = scene.textures.createCanvas('btn_kick', 90, 90);
+    let bkCtx = bk.context;
+    bkCtx.fillStyle = 'rgba(21, 101, 192, 0.45)';
+    bkCtx.strokeStyle = '#29b6f6';
+    bkCtx.lineWidth = 4;
+    bkCtx.beginPath(); bkCtx.arc(45, 45, 40, 0, Math.PI * 2); bkCtx.fill(); bkCtx.stroke();
+    bkCtx.fillStyle = '#fff'; bkCtx.font = 'bold 20px Arial'; bkCtx.textAlign = 'center'; bkCtx.textBaseline = 'middle';
+    bkCtx.fillText('PIED', 45, 45); bk.refresh();
+
+    let bj = scene.textures.createCanvas('btn_jump', 80, 80);
+    let bjCtx = bj.context;
+    bjCtx.fillStyle = 'rgba(46, 125, 50, 0.45)';
+    bjCtx.strokeStyle = '#66bb6a';
+    bjCtx.lineWidth = 3;
+    bjCtx.beginPath(); bjCtx.arc(40, 40, 36, 0, Math.PI * 2); bjCtx.fill(); bjCtx.stroke();
+    bjCtx.fillStyle = '#fff'; bjCtx.font = 'bold 17px Arial'; bjCtx.textAlign = 'center'; bjCtx.textBaseline = 'middle';
+    bjCtx.fillText('SAUT', 40, 40); bj.refresh();
+
+    let bs = scene.textures.createCanvas('btn_spec', 80, 80);
+    let bsCtx = bs.context;
+    bsCtx.fillStyle = 'rgba(183, 28, 28, 0.55)';
+    bsCtx.strokeStyle = '#e91e63';
+    bsCtx.lineWidth = 3;
+    bsCtx.beginPath(); bsCtx.arc(40, 40, 36, 0, Math.PI * 2); bsCtx.fill(); bsCtx.stroke();
+    bsCtx.fillStyle = '#fff'; bsCtx.font = 'bold 13px Arial'; bsCtx.textAlign = 'center'; bsCtx.textBaseline = 'middle';
+    bsCtx.fillText('SPÉCIAL', 40, 40); bs.refresh();
+
+    let go = scene.textures.createCanvas('go_arrow', 180, 80);
+    let goCtx = go.context;
+    goCtx.fillStyle = '#ffcc00';
+    goCtx.strokeStyle = '#000';
+    goCtx.lineWidth = 4;
+    goCtx.font = 'bold 28px Impact, Arial';
+    goCtx.strokeText('GO ➔', 10, 50);
+    goCtx.fillText('GO ➔', 10, 50);
+    go.refresh();
+
+    let hfx = scene.textures.createCanvas('hit_fx', 60, 60);
+    let hfxCtx = hfx.context;
+    hfxCtx.fillStyle = '#fff';
+    hfxCtx.strokeStyle = '#ff3300';
+    hfxCtx.lineWidth = 3;
+    hfxCtx.beginPath();
+    for (let a = 0; a < 10; a++) {
+        let r = a % 2 === 0 ? 25 : 10;
+        let x = 30 + Math.cos(a * Math.PI / 5) * r;
+        let y = 30 + Math.sin(a * Math.PI / 5) * r;
+        if (a === 0) hfxCtx.moveTo(x, y); else hfxCtx.lineTo(x, y);
+    }
+    hfxCtx.closePath(); hfxCtx.fill(); hfxCtx.stroke();
+    hfx.refresh();
+
+    drawPlayerFrames(scene);
+    drawEnemyFrames(scene);
+}
+
+function drawPlayerFrames(scene) {
+    let p1 = scene.textures.createCanvas('player_idle', 80, 110);
+    drawGuy(p1.context, 40, 100, '#1a365d', '#fff', '#1a233a', 'idle', false); p1.refresh();
+
+    let p2 = scene.textures.createCanvas('player_walk_1', 80, 110);
+    drawGuy(p2.context, 40, 100, '#1a365d', '#fff', '#1a233a', 'walk1', false); p2.refresh();
+
+    let p3 = scene.textures.createCanvas('player_walk_2', 80, 110);
+    drawGuy(p3.context, 40, 100, '#1a365d', '#fff', '#1a233a', 'walk2', false); p3.refresh();
+
+    let p4 = scene.textures.createCanvas('player_punch', 110, 110);
+    drawGuy(p4.context, 45, 100, '#1a365d', '#fff', '#1a233a', 'punch', false); p4.refresh();
+
+    let p5 = scene.textures.createCanvas('player_kick', 110, 110);
+    drawGuy(p5.context, 45, 100, '#1a365d', '#fff', '#1a233a', 'kick', false); p5.refresh();
+
+    let p6 = scene.textures.createCanvas('player_special', 110, 110);
+    drawGuy(p6.context, 45, 100, '#1a365d', '#fff', '#1a233a', 'special', false); p6.refresh();
+
+    let p7 = scene.textures.createCanvas('player_hit', 80, 110);
+    drawGuy(p7.context, 40, 100, '#1a365d', '#fff', '#1a233a', 'hit', false); p7.refresh();
+}
+
+function drawEnemyFrames(scene) {
+    let e1 = scene.textures.createCanvas('thug_idle', 80, 110);
+    drawGuy(e1.context, 40, 100, '#424242', '#757575', '#3e2723', 'idle', true); e1.refresh();
+    let e2 = scene.textures.createCanvas('thug_walk_1', 80, 110);
+    drawGuy(e2.context, 40, 100, '#424242', '#757575', '#3e2723', 'walk1', true); e2.refresh();
+    let e3 = scene.textures.createCanvas('thug_walk_2', 80, 110);
+    drawGuy(e3.context, 40, 100, '#424242', '#757575', '#3e2723', 'walk2', true); e3.refresh();
+    let e4 = scene.textures.createCanvas('thug_punch', 110, 110);
+    drawGuy(e4.context, 45, 100, '#424242', '#757575', '#3e2723', 'punch', true); e4.refresh();
+    let e5 = scene.textures.createCanvas('thug_hit', 80, 110);
+    drawGuy(e5.context, 40, 100, '#424242', '#757575', '#3e2723', 'hit', true); e5.refresh();
+    let e6 = scene.textures.createCanvas('thug_down', 110, 110);
+    drawGuy(e6.context, 55, 100, '#424242', '#757575', '#3e2723', 'down', true); e6.refresh();
+
+    let h1 = scene.textures.createCanvas('heavy_idle', 90, 115);
+    drawGuy(h1.context, 45, 105, '#111111', '#333333', '#111', 'idle', true, true); h1.refresh();
+    let h2 = scene.textures.createCanvas('heavy_walk_1', 90, 115);
+    drawGuy(h2.context, 45, 105, '#111111', '#333333', '#111', 'walk1', true, true); h2.refresh();
+    let h3 = scene.textures.createCanvas('heavy_walk_2', 90, 115);
+    drawGuy(h3.context, 45, 105, '#111111', '#333333', '#111', 'walk2', true, true); h3.refresh();
+    let h4 = scene.textures.createCanvas('heavy_punch', 120, 115);
+    drawGuy(h4.context, 50, 105, '#111111', '#333333', '#111', 'punch', true, true); h4.refresh();
+    let h5 = scene.textures.createCanvas('heavy_hit', 90, 115);
+    drawGuy(h5.context, 45, 105, '#111111', '#333333', '#111', 'hit', true, true); h5.refresh();
+    let h6 = scene.textures.createCanvas('heavy_down', 120, 115);
+    drawGuy(h6.context, 60, 105, '#111111', '#333333', '#111', 'down', true, true); h6.refresh();
+}
+
+function drawGuy(ctx, x, y, coatCol, pantCol, skinCol, pose, isEnemy, isHeavy = false) {
+    ctx.strokeStyle = '#000';
+    ctx.lineWidth = 3.5;
+
+    let scale = isHeavy ? 1.25 : 1.0;
+    let bW = (isHeavy ? 24 : 16) * scale;
+
+    ctx.fillStyle = pantCol;
+    if (pose === 'walk1') {
+        ctx.fillRect(x - 12, y - 45, 10, 45);
+        ctx.fillRect(x + 2, y - 40, 10, 40);
+    } else if (pose === 'walk2') {
+        ctx.fillRect(x - 2, y - 45, 10, 45);
+        ctx.fillRect(x - 12, y - 40, 10, 40);
+    } else if (pose === 'kick') {
+        ctx.fillRect(x - 15, y - 45, 12, 45);
+        ctx.fillRect(x, y - 55, 45, 12);
+    } else if (pose === 'down') {
+        ctx.fillRect(x - 30, y - 25, 40, 12);
+        ctx.fillRect(x - 10, y - 15, 35, 12);
+    } else {
+        ctx.fillRect(x - 10, y - 45, 10, 45);
+        ctx.fillRect(x + 2, y - 45, 10, 45);
+    }
+
+    ctx.fillStyle = '#fff';
+    if (pose === 'down') {
+        ctx.fillRect(x + 15, y - 25, 12, 8);
+        ctx.fillRect(x + 25, y - 15, 12, 8);
+    } else {
+        ctx.fillRect(x - 14, y - 6, 14, 8);
+        ctx.fillRect(x + 2, y - 6, 14, 8);
+    }
+
+    ctx.fillStyle = coatCol;
+    if (pose === 'down') {
+        ctx.fillRect(x - 50, y - 45, 45, 30);
+    } else {
+        ctx.fillRect(x - bW, y - 80, bW * 2, 40);
+        ctx.fillStyle = '#ffffff';
+        ctx.fillRect(x - bW + 2, y - 80, 3, 40);
+        ctx.fillRect(x + bW - 5, y - 80, 3, 40);
+    }
+
+    ctx.fillStyle = skinCol || '#d7ccc8';
+    let headY = pose === 'down' ? y - 40 : y - 95;
+    let headX = pose === 'down' ? x - 62 : x;
+    ctx.beginPath();
+    ctx.arc(headX, headY, 13 * scale, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+
+    ctx.fillStyle = isEnemy ? '#212121' : '#0d1b2a';
+    if (!isEnemy) {
+        ctx.beginPath();
+        ctx.arc(headX, headY - 4, 13 * scale, Math.PI, 0);
+        ctx.fill();
+        ctx.fillRect(headX, headY - 8, 16, 5);
+    } else {
+        ctx.beginPath();
+        ctx.arc(headX, headY, 15 * scale, Math.PI * 0.8, Math.PI * 2.2);
+        ctx.fill();
+    }
+
+    ctx.fillStyle = coatCol;
+    if (pose === 'punch') {
+        ctx.fillRect(x, y - 76, 55, 12);
+        ctx.fillStyle = skinCol || '#d7ccc8';
+        ctx.fillRect(x + 55, y - 76, 10, 12);
+    } else if (pose === 'special') {
+        ctx.fillRect(x - 20, y - 70, 50, 12);
+        ctx.fillRect(x + 10, y - 85, 35, 12);
+    } else if (pose === 'down') {
+        ctx.fillRect(x - 45, y - 55, 20, 10);
+    } else {
+        ctx.fillRect(x + 5, y - 72, 14, 18);
+        ctx.fillRect(x - 18, y - 72, 14, 18);
+    }
+}
+
+function createPlayerAnimations(scene) {
+    scene.anims.create({ key: 'p_idle', frames: [{ key: 'player_idle' }], frameRate: 1 });
+    scene.anims.create({ key: 'p_walk', frames: [{ key: 'player_walk_1' }, { key: 'player_walk_2' }], frameRate: 6, repeat: -1 });
+    scene.anims.create({ key: 'p_punch', frames: [{ key: 'player_punch' }], frameRate: 8 });
+    scene.anims.create({ key: 'p_kick', frames: [{ key: 'player_kick' }], frameRate: 8 });
+    scene.anims.create({ key: 'p_special', frames: [{ key: 'player_special' }], frameRate: 8 });
+    scene.anims.create({ key: 'p_hit', frames: [{ key: 'player_hit' }], frameRate: 5 });
+
+    scene.anims.create({ key: 'thug_idle', frames: [{ key: 'thug_idle' }], frameRate: 1 });
+    scene.anims.create({ key: 'thug_walk', frames: [{ key: 'thug_walk_1' }, { key: 'thug_walk_2' }], frameRate: 5, repeat: -1 });
+    scene.anims.create({ key: 'thug_punch', frames: [{ key: 'thug_punch' }], frameRate: 6 });
+    scene.anims.create({ key: 'thug_hit', frames: [{ key: 'thug_hit' }], frameRate: 5 });
+    scene.anims.create({ key: 'thug_down', frames: [{ key: 'thug_down' }], frameRate: 1 });
+
+    scene.anims.create({ key: 'heavy_idle', frames: [{ key: 'heavy_idle' }], frameRate: 1 });
+    scene.anims.create({ key: 'heavy_walk', frames: [{ key: 'heavy_walk_1' }, { key: 'heavy_walk_2' }], frameRate: 4, repeat: -1 });
+    scene.anims.create({ key: 'heavy_punch', frames: [{ key: 'heavy_punch' }], frameRate: 5 });
+    scene.anims.create({ key: 'heavy_hit', frames: [{ key: 'heavy_hit' }], frameRate: 5 });
+    scene.anims.create({ key: 'heavy_down', frames: [{ key: 'heavy_down' }], frameRate: 1 });
+}
+
+let audioCtx = null;
+function createAudioSynthesizer() {
+    const AudioContextClass = window.AudioContext || window.webkitAudioContext;
+    if (AudioContextClass && !audioCtx) {
+        audioCtx = new AudioContextClass();
+    }
+}
+
+function playSfx(key, volume) {
+    if (!audioCtx) return;
+    if (audioCtx.state === 'suspended') {
+        audioCtx.resume().catch(() => {});
+    }
+    const osc = audioCtx.createOscillator();
+    const gain = audioCtx.createGain();
+    if (key === 'sfx_swipe') {
+        osc.type = 'triangle';
+        osc.frequency.setValueAtTime(300, audioCtx.currentTime);
+        osc.frequency.exponentialRampToValueAtTime(80, audioCtx.currentTime + 0.15);
+    } else if (key === 'sfx_hit') {
+        osc.type = 'sawtooth';
+        osc.frequency.setValueAtTime(150, audioCtx.currentTime);
+        osc.frequency.exponentialRampToValueAtTime(50, audioCtx.currentTime + 0.12);
+    } else if (key === 'sfx_hit_player') {
+        osc.type = 'square';
+        osc.frequency.setValueAtTime(100, audioCtx.currentTime);
+        osc.frequency.exponentialRampToValueAtTime(40, audioCtx.currentTime + 0.18);
+    } else {
+        osc.type = 'sine';
+        osc.frequency.setValueAtTime(180, audioCtx.currentTime);
+        osc.frequency.exponentialRampToValueAtTime(320, audioCtx.currentTime + 0.2);
+    }
+    gain.gain.setValueAtTime(volume || 0.5, audioCtx.currentTime);
+    gain.gain.linearRampToValueAtTime(0.01, audioCtx.currentTime + 0.18);
+    osc.connect(gain);
+    gain.connect(audioCtx.destination);
+    osc.start();
+    osc.stop(audioCtx.currentTime + 0.19);
+}
+</script>
+
+</body>
+</html>
